@@ -3,6 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex,nofollow">
 <title>리얼무브먼트 · 체험 스케줄</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -861,9 +862,28 @@
     }
     .drawer.on { transform: translate(-50%, 0); }
   }
+  .pin-overlay { position: fixed; inset: 0; z-index: 200; background: rgba(15, 23, 42, .58); display: none; align-items: center; justify-content: center; padding: 20px; }
+  .pin-overlay.open { display: flex; }
+  .pin-card { width: min(340px, 100%); background: #fff; border-radius: 16px; padding: 22px 20px 18px; box-shadow: 0 18px 48px rgba(0,0,0,.28); }
+  .pin-card h2 { font-size: 17px; font-weight: 800; margin-bottom: 6px; }
+  .pin-desc { font-size: 12px; color: var(--mute); line-height: 1.5; margin-bottom: 14px; }
+  .pin-card input { width: 100%; padding: 11px 12px; border: 1px solid var(--line); border-radius: 10px; font-size: 16px; letter-spacing: .12em; }
+  .pin-btn { width: 100%; margin-top: 10px; padding: 12px; border: 0; border-radius: 10px; background: #111; color: #fff; font-size: 14px; font-weight: 800; }
+  .pin-btn:disabled { opacity: .55; }
+  .pin-err { min-height: 16px; margin-top: 8px; font-size: 12px; font-weight: 700; color: var(--danger); text-align: center; }
 </style>
 </head>
 <body>
+  <div class="pin-overlay open" id="pinOverlay" role="dialog" aria-modal="true" aria-labelledby="pinTitle">
+    <div class="pin-card">
+      <h2 id="pinTitle">스텝 PIN</h2>
+      <p class="pin-desc">체험 스케줄 관리 화면입니다. 스텝 PIN을 입력해 주세요.</p>
+      <input type="tel" id="pinInput" inputmode="numeric" autocomplete="off" maxlength="8" placeholder="PIN" aria-label="스텝 PIN">
+      <button type="button" class="pin-btn" id="pinSubmit">입장</button>
+      <p class="pin-err" id="pinErr" role="alert"></p>
+    </div>
+  </div>
+
   <header class="top">
     <div class="top-row">
       <div>
@@ -1050,6 +1070,9 @@
   var SYNC_AVG_KEY = "rm_event_schedule_sync_avg_ms_v2";
   var SYNC_DIRTY_KEY = "rm_event_schedule_dirty_v1";
   var GAS_URL = "https://script.google.com/macros/s/AKfycbwVJSc6rY5tcBSB1VaRi4DBEXGyUBr1ADFfs6QEA9Z9bu0G-0mdMAv374-MdPVYMnSaeQ/exec";
+  // apply/index.html 강사 PIN 세션 키와 동일 (같은 오리진 breezefeel.github.io)
+  var PIN_KEY = "real_instructor_pin_v1";
+  var pinGateOpen = false;
   var EVENT_DEFAULT_DATE = "2026-09-12";
   var PLACE_DEFAULT = "작전이음길 · 가현근린공원 안전 ZONE";
   var PROGRAM = "패시브 스트레칭";
@@ -1751,9 +1774,78 @@
     return false;
   }
 
+  function readPin() {
+    try { return sessionStorage.getItem(PIN_KEY) || ""; } catch (e) { return ""; }
+  }
+  function savePin(pin) {
+    try { sessionStorage.setItem(PIN_KEY, pin); } catch (e) {}
+  }
+  function clearPin() {
+    try { sessionStorage.removeItem(PIN_KEY); } catch (e) {}
+  }
+  function showPin(show) {
+    var el = document.getElementById("pinOverlay");
+    if (!el) return;
+    el.classList.toggle("open", !!show);
+    if (show) setTimeout(function () {
+      var input = document.getElementById("pinInput");
+      if (input) input.focus();
+    }, 80);
+  }
+  function setPinError(msg) {
+    var el = document.getElementById("pinErr");
+    if (el) el.textContent = msg || "";
+  }
+  function submitPin() {
+    var input = document.getElementById("pinInput");
+    var pin = input ? String(input.value || "").trim() : "";
+    if (!pin) {
+      setPinError("PIN을 입력해 주세요");
+      if (input) input.focus();
+      return;
+    }
+    var btn = document.getElementById("pinSubmit");
+    if (btn) btn.disabled = true;
+    setPinError("");
+    gasRequest({ action: "instructorVerifyPin", pin: pin }).then(function (data) {
+      if (btn) btn.disabled = false;
+      if (data && (data.ok || !data.pinRequired)) {
+        savePin(pin);
+        pinGateOpen = true;
+        setPinError("");
+        showPin(false);
+        startInitialSync();
+      } else {
+        setPinError((data && data.message) || "PIN이 올바르지 않습니다");
+        if (input) input.select();
+      }
+    });
+  }
+  function bindPinGate() {
+    var btn = document.getElementById("pinSubmit");
+    var input = document.getElementById("pinInput");
+    if (btn) btn.addEventListener("click", submitPin);
+    if (input) input.addEventListener("keydown", function (e) {
+      if (e.key === "Enter") submitPin();
+    });
+  }
+  function startInitialSync() {
+    if (syncLocalDirty) {
+      markSyncDirty();
+      syncPushQueued = true;
+    }
+    pullFromSheet({ quiet: true, replace: false, showUi: true });
+  }
+
   function gasRequest(payload) {
+    payload = payload || {};
+    if (!pinGateOpen && payload.action !== "instructorVerifyPin") {
+      showPin(true);
+      return Promise.resolve({ ok: false, needPin: true, gated: true, message: "스텝 PIN 입력 필요" });
+    }
     // Apps Script는 모바일 Safari에서 GET+리다이렉트가 자주 깨지므로 항상 POST
-    var body = JSON.stringify(payload || {});
+    // apply/index.html과 동일하게 요청마다 pin을 함께 보낸다.
+    var body = JSON.stringify(Object.assign({ pin: readPin() }, payload));
     var ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
     var timedOut = false;
     activeGasAbort = ctrl;
@@ -1794,6 +1886,12 @@
       .then(function (result) {
         clearTimeout(timer);
         if (activeGasAbort === ctrl) activeGasAbort = null;
+        if (result && result.needPin && !result.gated && payload.action !== "instructorVerifyPin") {
+          pinGateOpen = false;
+          clearPin();
+          setPinError("PIN이 필요합니다. 다시 입력해 주세요.");
+          showPin(true);
+        }
         return result;
       });
   }
@@ -2039,6 +2137,7 @@
   }
 
   function checkRemoteForUpdate() {
+    if (!pinGateOpen) return Promise.resolve(null);
     if (syncCheckBusy || syncBusy) return Promise.resolve(null);
     if (syncLocalDirty || syncPushQueued) return Promise.resolve(null);
     syncCheckBusy = true;
@@ -3786,11 +3885,14 @@
   updateMeta();
   renderBoard();
   paintSyncButton();
-  if (syncLocalDirty) {
-    markSyncDirty();
-    syncPushQueued = true;
+  bindPinGate();
+  pinGateOpen = !!readPin();
+  if (pinGateOpen) {
+    showPin(false);
+    startInitialSync();
+  } else {
+    showPin(true);
   }
-  pullFromSheet({ quiet: true, replace: false, showUi: true });
 
   ["pointerdown", "touchstart", "keydown", "focusin"].forEach(function (type) {
     document.addEventListener(
